@@ -24,6 +24,8 @@ import type {
 } from '../types'
 
 const PANE = 'pr-panel'
+// Keep in step with .claude-plugin/plugin.json.
+const VERSION = '0.4.0'
 const SUMMARY_MODEL = 'haiku'
 const BRANCH_POLL_MS = 15_000
 const LIST_POLL_MS = 90_000
@@ -148,10 +150,11 @@ async function me() {
 
 // ---------------------------------------------------------------- the chat's repos
 //
-// "The current repo" is every GitHub repository this chat works with: the
+// "The current repo" is every GitHub repository connected to this chat: the
 // session's folder (or a repository in one of its direct subfolders), folders
-// added to the session, and the repositories its tool calls reached (a file
-// path inside a clone, `git -C <dir>`, `-R owner/repo`, a github.com URL).
+// added to the session, and local clones its tool calls worked in (a file
+// path inside a clone, `git -C <dir>`, `Set-Location <dir>`). A repository
+// only named in a command (`-R owner/repo`, a github.com URL) is not one.
 
 type ChatRepo = { repo: string; dir?: string }
 
@@ -164,7 +167,6 @@ const parentOf = (p: string) => {
 
 const rootCache = new Map<string, string | null>() // folder -> git root or null
 const dirRepoCache = new Map<string, string | null>() // git root -> owner/repo
-const nameCache = new Map<string, string | null>() // owner/repo as written -> canonical
 
 async function gitRootOf(path: string): Promise<string | null> {
   const start = norm(path)
@@ -203,46 +205,31 @@ async function repoOfDir(dir: string): Promise<string | null> {
   return repo
 }
 
-async function canonicalRepo(name: string): Promise<string | null> {
-  const known = nameCache.get(name.toLowerCase())
-  if (known !== undefined) return known
-  const r = await gh(['repo', 'view', name, '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], undefined, 30_000)
-  const repo = r.isOk && r.out.trim() ? r.out.trim() : null
-  nameCache.set(name.toLowerCase(), repo)
-  return repo
-}
-
 const PATH_RE = /(?:"([A-Za-z]:[\\/][^"]+)"|'([A-Za-z]:[\\/][^']+)'|([A-Za-z]:[\\/][^\s"'`|;&<>*?]+)|(?:^|[\s"'=])\/([a-zA-Z])\/([^\s"'`|;&<>*?]+))/g
-const NAME_RE = /(?:-R|--repo)[ =]["']?([\w.-]+\/[\w.-]+)|github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?(?=[/\s"'#?)]|$)/g
 
-function scanText(text: string, paths: Set<string>, names: Set<string>) {
+function scanText(text: string, paths: Set<string>) {
   for (const m of text.matchAll(PATH_RE)) {
     const p = m[1] ?? m[2] ?? m[3] ?? (m[4] && m[5] ? `${m[4].toUpperCase()}:/${m[5]}` : undefined)
     if (p) paths.add(norm(p))
-  }
-  for (const m of text.matchAll(NAME_RE)) {
-    const n = m[1] ?? (m[2] && m[3] ? `${m[2]}/${m[3]}` : undefined)
-    if (n) names.add(n)
   }
 }
 
 type ToolUseLike = { tool: string; input: Record<string, unknown> }
 
-function scanToolUse(use: ToolUseLike, paths: Set<string>, names: Set<string>) {
+function scanToolUse(use: ToolUseLike, paths: Set<string>) {
   for (const key of ['file_path', 'path', 'notebook_path']) {
     const v = use.input[key]
     if (typeof v === 'string' && /^([A-Za-z]:)?[\\/]/.test(v)) paths.add(norm(v))
   }
   for (const key of ['command', 'cwd']) {
     const v = use.input[key]
-    if (typeof v === 'string') scanText(v, paths, names)
+    if (typeof v === 'string') scanText(v, paths)
   }
 }
 
 async function discoverRepos(): Promise<ChatRepo[]> {
   const cwd = norm(await io().cwd())
   const paths = new Set<string>()
-  const names = new Set<string>()
   const ordered: string[] = [] // dirs whose repo goes first: the session's own
 
   // 1. The session's folder, else the repositories in its direct subfolders.
@@ -260,7 +247,7 @@ async function discoverRepos(): Promise<ChatRepo[]> {
   for (const d of await io().addedDirs()) paths.add(norm(d))
   // 3. What the chat's tool calls touched.
   try {
-    for (const msg of await io().messages()) for (const use of msg.toolUses) scanToolUse(use, paths, names)
+    for (const msg of await io().messages()) for (const use of msg.toolUses) scanToolUse(use, paths)
   } catch {
     // no transcript readable: the folders above stand
   }
@@ -278,14 +265,6 @@ async function discoverRepos(): Promise<ChatRepo[]> {
     if (repo && !seen.has(repo.toLowerCase())) {
       seen.add(repo.toLowerCase())
       out.push({ repo, dir })
-    }
-  }
-  for (const n of [...names].slice(0, 30)) {
-    if (seen.has(n.toLowerCase())) continue
-    const repo = await canonicalRepo(n)
-    if (repo && !seen.has(repo.toLowerCase())) {
-      seen.add(repo.toLowerCase())
-      out.push({ repo })
     }
   }
   return out
@@ -1086,7 +1065,9 @@ export const register: Register = on => {
           {flashRow}
           <Box flexDirection="column">{rows}</Box>
           {list.status === 'ready' && list.error && <Text color="warning">⚠ {list.error}</Text>}
-          {list.updatedAt && <Text dimColor size="caption">Aktualisiert {ago(list.updatedAt)}</Text>}
+          <Text dimColor size="caption">
+            {list.updatedAt ? `Aktualisiert ${ago(list.updatedAt)} · ` : ''}pr-panel v{VERSION}
+          </Text>
         </Box>
       )
     }
@@ -1589,6 +1570,7 @@ export const register: Register = on => {
           {pr.diffError && <Text color="error">Diff: {pr.diffError}</Text>}
           {pr.files.map(renderFile)}
         </Box>
+        <Text dimColor size="caption">pr-panel v{VERSION}</Text>
       </Box>
     )
   })

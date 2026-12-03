@@ -252,6 +252,8 @@ test('the shared repo a chat worked in counts as one of its repos', async ($, on
   setup(on, '/pibi', [
     { tool: 'Bash', input: { command: 'git -C "C:\\PiBi-build\\proto" status' } },
     { tool: 'Read', input: { file_path: 'C:/PiBi-build/proto/README.md' } },
+    // Only named, never worked in: not connected to the chat.
+    { tool: 'Bash', input: { command: 'gh pr list -R other/repo && git clone https://github.com/other/repo2' } },
   ])
   await $.session.start({ cwd: '/pibi', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -260,6 +262,7 @@ test('the shared repo a chat worked in counts as one of its repos', async ($, on
 
   expect(await keys(ui)).toContain('pr-acme/proto-2')
   expect(await ui.find({ type: 'Text', text: /2 Repos dieses Chats/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /pr-panel v\d+\.\d+\.\d+/ })).toBeTruthy()
   // Only the chat's own repos are asked for.
   const asked = new Set(calls.flatMap(c => (c.includes('-R') ? [c[c.indexOf('-R') + 1] ?? ''] : [])))
   expect([...asked].sort()).toEqual(['acme/pibi', 'acme/proto'])
