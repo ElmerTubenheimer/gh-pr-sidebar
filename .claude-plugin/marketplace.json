@@ -1,0 +1,5 @@
+{
+  "name": "gh-pr-sidebar",
+  "owner": { "name": "ElmerTubenheimer" },
+  "plugins": [{ "name": "pr-panel", "source": "./" }]
+}

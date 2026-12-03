@@ -1,0 +1,41 @@
+# pr-panel – GitHub-PRs im Seitenfenster von Claude Code
+
+Ein Mod für Claude Code, der ein Seitenfenster „Pull Requests“ öffnet. Er arbeitet über die installierte und angemeldete GitHub-CLI (`gh`) im Ordner der Session.
+
+## Was er zeigt
+
+- **Nur passende PRs:** zuerst die PR zum aktuellen Branch, dann offene PRs im Repo, die dein Review brauchen oder von dir stammen.
+- **Abgearbeitet:** Gemergte und geschlossene PRs verschwinden. Ebenso PRs, bei denen dein letztes Approve oder Request changes auf dem aktuellen Stand liegt. Kommen neue Commits oder wird dein Review erneut angefragt, erscheinen sie wieder.
+- **Automatisch aktuell:** Die Liste lädt neu, wenn sich Branch oder Commit ändern. Den Stand der PRs holt der Mod alle 90 s neu, dazu gibt es einen Knopf „Neu laden“.
+- **Detailansicht:** Beschreibung, CI-Status, eine Zusammenfassung der Kommentare durch Claude (offene Punkte zuerst), Review-Threads und der Diff, pro Datei einklappbar.
+
+## Aktionen
+
+Allgemeiner Kommentar, Kommentar an einer Diff-Zeile, Antworten auf Threads, Threads als erledigt markieren, Approve, Request changes, Merge (standardmäßig Squash, andere Methoden wählbar, soweit das Repo sie erlaubt) und PR schließen. Merge und Schließen laufen erst nach einer Bestätigung. Rote oder laufende Checks und Konflikte werden dabei deutlich gewarnt. Nichts wird ohne Klick ausgeführt.
+
+## Voraussetzungen
+
+- Claude Code
+- GitHub-CLI `gh`, angemeldet (`gh auth login`)
+
+## Installation
+
+Im Prompt einer Terminal-Session von Claude Code:
+
+```
+/plugin install pr-panel --marketplace ElmerTubenheimer/gh-pr-sidebar
+```
+
+Dann `y`, um den Marketplace hinzuzufügen, und einen Geltungsbereich wählen.
+
+Aus einer Shell:
+
+```
+claude plugin install pr-panel --marketplace ElmerTubenheimer/gh-pr-sidebar
+```
+
+In der Desktop-App, wo `/plugin` nicht läuft: auf das + neben dem Eingabefeld klicken, dann Plugins, dann Add marketplace mit `ElmerTubenheimer/gh-pr-sidebar`, dann Add plugin.
+
+## Benutzung
+
+Das Fenster öffnet sich beim Start einer Session von selbst, sofern genug Platz ist. Sonst öffnet `/prs` es.
