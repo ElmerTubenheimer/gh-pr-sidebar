@@ -1,4 +1,24 @@
-# pr-panel – GitHub-PRs im Seitenfenster von Claude Code
+# pr-panel – GitHub pull requests in a Claude Code side panel
+
+Shows the pull requests that matter right now, next to the chat: the PR for the current branch, PRs waiting for your review, and your own – only from the repositories connected to the chat.
+
+Click one to open it like on GitHub: merge status, checks, approvals and the formatted description, plus a Claude summary of the comments (open points first) and the diff, collapsible per file.
+
+Comment (generally or on a line), reply to threads, resolve them, approve, request changes, edit the description – all right in the panel. Merging and closing need a confirmation, with a clear warning on red checks or conflicts.
+
+Handled PRs disappear on their own and come back when new commits arrive.
+
+**Requires** the GitHub CLI (`gh`), signed in. **Install** in Claude Code:
+
+```
+/plugin install pr-panel --marketplace ElmerTubenheimer/gh-pr-sidebar
+```
+
+In the desktop app: + next to the prompt → Plugins → Add marketplace `ElmerTubenheimer/gh-pr-sidebar` → Add plugin.
+
+---
+
+## Deutsch
 
 Ein Mod für Claude Code, der ein Seitenfenster „Pull Requests“ öffnet. Er arbeitet über die installierte und angemeldete GitHub-CLI (`gh`) im Ordner der Session.
 
