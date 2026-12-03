@@ -3,6 +3,7 @@ export type PrPanelCi = 'pass' | 'fail' | 'pending' | 'none'
 export type PrPanelReason = 'branch' | 'review' | 'mine' | 'rereview'
 
 export type PrPanelItem = {
+  repo: string
   number: number
   title: string
   author: string
@@ -19,7 +20,7 @@ export type PrPanelList = {
   branch?: string
   head?: string
   me?: string
-  mergeMethods: string[]
+  repos: string[]
   items: PrPanelItem[]
   updatedAt?: string
 }
@@ -52,6 +53,8 @@ export type PrPanelFile = {
 export type PrPanelReview = { author: string; state: string; body: string; at: string }
 
 export type PrPanelPr = {
+  repo: string
+  mergeMethods: string[]
   number: number
   title: string
   body: string
@@ -75,6 +78,7 @@ export type PrPanelPr = {
 }
 
 export type PrPanelDetail = {
+  repo: string | null
   number: number | null
   status: 'idle' | 'loading' | 'ready' | 'error'
   error?: string

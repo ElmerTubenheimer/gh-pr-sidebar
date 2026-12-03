@@ -53,27 +53,40 @@ const DIFF = [
   '',
 ].join('\n')
 
+// Folders with a clone in them, as the fake disk knows them.
+const CLONES: Record<string, string> = {
+  '/repo': 'acme/app',
+  '/proj/protokoll': 'acme/proto',
+  '/pibi': 'acme/pibi',
+  '/PiBi-build/proto': 'acme/proto',
+}
+const slash = (p: string) => p.split(String.fromCharCode(92)).join('/')
+const cloneOf = (p?: string) =>
+  p === undefined ? undefined : Object.entries(CLONES).find(([dir]) => slash(p).endsWith(dir))?.[1]
+
 const calls: string[][] = []
 let isEmptyRepo = false
 
 function fakeGh(argv: readonly string[], cwd?: string) {
   calls.push([...argv, `@${cwd ?? ''}`])
   const a = argv.join(' ')
-  if (a.startsWith('git rev-parse --show-toplevel')) return cwd === '/proj' ? fail('not a git repository') : ok(`${cwd}
-`)
-  if (a.startsWith('git rev-parse --abbrev-ref')) return ok('feature-x\n')
+  if (a.startsWith('git rev-parse --abbrev-ref')) return ok(cloneOf(cwd) === 'acme/app' ? 'feature-x\n' : 'main\n')
   if (a.startsWith('git rev-parse HEAD')) return ok('abc\n')
+  if (a === 'gh repo view --json nameWithOwner --jq .nameWithOwner') {
+    const repo = cloneOf(cwd)
+    return repo ? ok(`${repo}\n`) : fail('not a git repository')
+  }
   if (a.startsWith('gh repo view'))
-    return ok(
-      JSON.stringify({
-        nameWithOwner: 'acme/app',
-        squashMergeAllowed: true,
-        mergeCommitAllowed: false,
-        rebaseMergeAllowed: true,
-      }),
-    )
+    return ok(JSON.stringify({ squashMergeAllowed: true, mergeCommitAllowed: false, rebaseMergeAllowed: true }))
   if (a.startsWith('gh api user')) return ok('me\n')
-  if (isEmptyRepo && a.startsWith('gh pr')) return ok(a.startsWith('gh pr view') ? '' : '[]')
+  if (a.startsWith('gh search')) return fail('the mod must not search GitHub')
+
+  if (a.includes('-R acme/proto') || a.includes('-R acme/pibi')) {
+    if (a.includes('-R acme/proto') && a.includes('--author @me')) return ok(JSON.stringify([pr(2, 'me')]))
+    return a.startsWith('gh pr view') ? fail('no pull requests found') : ok('[]')
+  }
+
+  if (isEmptyRepo && a.startsWith('gh pr')) return a.startsWith('gh pr view') ? fail('none') : ok('[]')
   if (a.startsWith('gh pr view feature-x')) return ok(JSON.stringify(pr(10, 'me')))
   if (a.includes('review-requested:@me'))
     return ok(JSON.stringify([pr(20, 'bob', { statusCheckRollup: red, mergeable: 'CONFLICTING' })]))
@@ -128,12 +141,29 @@ function fakeGh(argv: readonly string[], cwd?: string) {
   return fail(`unexpected: ${a}`)
 }
 
-test('list, detail, warnings and confirmed merge', async ($, on) => {
+type Use = { tool: string; input: Record<string, unknown> }
+
+function setup(on: On, cwd: string, uses: Use[] = []) {
   on('command.register', () => ({ value: { command: 'prs' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/repo' }))
+  on('session.cwd', () => ({ value: cwd }))
+  on('session.messages', () => ({
+    value: [{ role: 'assistant', text: '', toolUses: uses.map((u, i) => ({ tool_use_id: `t${i}`, ...u })) }],
+  }))
   on('process.run', (_, e) => fakeGh(e.argv, e.init?.cwd))
+  on('fs.list', () => ({
+    value: [
+      { name: '.cache', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
+      { name: 'docs', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
+      { name: 'protokoll', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
+      { name: 'notes.md', kind: 'file', size: 1, mtimeMs: 0, isLink: false },
+    ],
+  }))
+  on('fs.exists', (_, e) => {
+    const p = slash(e.path)
+    return { value: p.endsWith('/.git') && cloneOf(p.slice(0, -5)) !== undefined }
+  })
   on('model.complete', () => ({
     value: {
       isAnswered: true,
@@ -142,25 +172,31 @@ test('list, detail, warnings and confirmed merge', async ($, on) => {
       usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
     },
   }))
+}
 
+type Drawing = { findAll: (q: { type: 'Button' }) => Promise<readonly { key?: string }[]> }
+const keys = async (ui: Drawing) => (await ui.findAll({ type: 'Button' })).map(b => b.key)
+
+test('list, detail, warnings and confirmed merge', async ($, on) => {
+  setup(on, '/repo')
   await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
 
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     await ui.press({ key: 'refresh' })
 
-    const rows = (await ui.findAll({ type: 'Button' })).map(b => b.key)
-    expect(rows).toContain('pr-10')
-    expect(rows).toContain('pr-20')
-    expect(rows).toContain('pr-31')
-    expect(rows).not.toContain('pr-30')
-    expect(rows.indexOf('pr-10')).toBeLessThan(rows.indexOf('pr-20'))
+    const rows = await keys(ui)
+    expect(rows).toContain('pr-acme/app-10')
+    expect(rows).toContain('pr-acme/app-20')
+    expect(rows).toContain('pr-acme/app-31')
+    expect(rows).not.toContain('pr-acme/app-30')
+    expect(rows.indexOf('pr-acme/app-10')).toBeLessThan(rows.indexOf('pr-acme/app-20'))
 
     // Detail
-    await ui.press({ key: 'pr-20' })
-    expect((await ui.find({ type: 'Text', text: /Merge-Konflikte/ }))).toBeTruthy()
-    expect((await ui.find({ type: 'Text', text: /1 fehlgeschlagen/ }))).toBeTruthy()
-    expect((await ui.find({ type: 'Text', text: /Why 3\?/ }))).toBeTruthy()
+    await ui.press({ key: 'pr-acme/app-20' })
+    expect(await ui.find({ type: 'Text', text: /Merge-Konflikte/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /1 fehlgeschlagen/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Why 3\?/ })).toBeTruthy()
 
     // Merge only after confirmation
     calls.length = 0
@@ -181,24 +217,6 @@ test('list, detail, warnings and confirmed merge', async ($, on) => {
   }
 })
 
-
-function setup(on: On, cwd: string) {
-  on('command.register', () => ({ value: { command: 'prs' } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: cwd }))
-  on('process.run', (_, e) => fakeGh(e.argv, e.init?.cwd))
-  on('fs.list', () => ({
-    value: [
-      { name: '.cache', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
-      { name: 'docs', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
-      { name: 'protokoll', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
-      { name: 'notes.md', kind: 'file', size: 1, mtimeMs: 0, isLink: false },
-    ],
-  }))
-  on('fs.exists', (_, e) => ({ value: e.path.split(String.fromCharCode(92)).join('/').endsWith('/proj/protokoll/.git') }))
-}
-
 test('a project folder uses the repository in its subfolder', async ($, on) => {
   setup(on, '/proj')
   await $.session.start({ cwd: '/proj', surface: 'desktop', isInteractive: true })
@@ -206,12 +224,30 @@ test('a project folder uses the repository in its subfolder', async ($, on) => {
   calls.length = 0
   await ui.press({ key: 'refresh' })
 
-  const rows = (await ui.findAll({ type: 'Button' })).map(b => b.key)
-  expect(rows).toContain('pr-10')
-  const branch = calls.find(c => c.join(' ').startsWith('git rev-parse --abbrev-ref'))
-  expect(branch?.at(-1)).toBe('@/proj/protokoll')
-  // Only the one repository is asked for: no search across GitHub.
+  expect(await keys(ui)).toContain('pr-acme/proto-2')
   expect(calls.some(c => c[1] === 'search')).toBe(false)
+  await ui.unmount()
+})
+
+test('the shared repo a chat worked in counts as one of its repos', async ($, on) => {
+  setup(on, '/pibi', [
+    { tool: 'Bash', input: { command: 'git -C "C:\\PiBi-build\\proto" status' } },
+    { tool: 'Read', input: { file_path: 'C:/PiBi-build/proto/README.md' } },
+  ])
+  await $.session.start({ cwd: '/pibi', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  calls.length = 0
+  await ui.press({ key: 'refresh' })
+
+  expect(await keys(ui)).toContain('pr-acme/proto-2')
+  expect(await ui.find({ type: 'Text', text: /2 Repos dieses Chats/ })).toBeTruthy()
+  // Only the chat's own repos are asked for.
+  const asked = new Set(calls.flatMap(c => (c.includes('-R') ? [c[c.indexOf('-R') + 1] ?? ''] : [])))
+  expect([...asked].sort()).toEqual(['acme/pibi', 'acme/proto'])
+
+  await ui.press({ key: 'pr-acme/proto-2' })
+  const view = calls.find(c => c[1] === 'pr' && c[2] === 'view' && c[3] === '2')
+  expect(view?.slice(0, 6)).toEqual(['gh', 'pr', 'view', '2', '-R', 'acme/proto'])
   await ui.unmount()
 })
 

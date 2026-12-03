@@ -33,13 +33,13 @@ const MAX_LINE_BUTTONS = 400
 
 const listAtom = atom(
   { plugin: 'pr-panel', key: 'list' } as const,
-  { status: 'idle', mergeMethods: [], items: [] } as PrPanelList,
-  { shape: 'list-1' },
+  { status: 'idle', repos: [], items: [] } as PrPanelList,
+  { shape: 'list-2' },
 )
 const detailAtom = atom(
   { plugin: 'pr-panel', key: 'detail' } as const,
-  { number: null, status: 'idle' } as PrPanelDetail,
-  { shape: 'detail-1' },
+  { repo: null, number: null, status: 'idle' } as PrPanelDetail,
+  { shape: 'detail-2' },
 )
 const summaryAtom = atom(
   { plugin: 'pr-panel', key: 'summary' } as const,
@@ -69,6 +69,8 @@ type Io = {
   cwd: () => Promise<string>
   listDirs: (path: string) => Promise<string[]>
   exists: (path: string) => Promise<boolean>
+  addedDirs: () => Promise<string[]>
+  messages: () => Promise<{ toolUses: { tool: string; input: Record<string, unknown> }[] }[]>
   complete: (request: ModelCompleteRequest) => Promise<ModelCompleteResult>
   after: (ms: number, fn: () => void) => void
   list: (fn: (v: PrPanelList) => PrPanelList) => Promise<unknown>
@@ -90,7 +92,6 @@ function io(): Io {
 let listToken = 0
 let detailToken = 0
 let lastGitKey = ''
-let repoCache: { cwd: string; repo: string; methods: string[] } | null = null
 let meCache: string | null = null
 
 // ---------------------------------------------------------------- gh / git
@@ -136,69 +137,183 @@ function firstLine(text: string) {
   return line.length > 300 ? line.slice(0, 300) + '…' : line
 }
 
-// The session's repository: its folder, or, where that folder holds no Git
-// repository itself, the first direct subfolder that does (a project folder
-// with its repository one level down).
-async function findRepoDir(): Promise<string | null> {
-  const cwd = await io().cwd()
-  const here = await run(['git', 'rev-parse', '--show-toplevel'], undefined, 10_000, cwd)
-  if (here.isOk) return cwd
-  let dirs: string[] = []
-  try {
-    dirs = await io().listDirs(cwd)
-  } catch {
-    return null
-  }
-  const sep = cwd.includes('\\') ? '\\' : '/'
-  for (const name of dirs.filter(d => !d.startsWith('.')).sort().slice(0, 50)) {
-    const dir = cwd.replace(/[\\/]$/, '') + sep + name
-    if (await io().exists(dir + sep + '.git')) return dir
-  }
-  return null
-}
-
-async function gitState() {
-  const dir = await findRepoDir()
-  if (!dir) return null
-  const [b, h] = await Promise.all([
-    run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], undefined, 10_000, dir),
-    run(['git', 'rev-parse', 'HEAD'], undefined, 10_000, dir),
-  ])
-  if (!b.isOk) return null
-  return { branch: b.out.trim(), head: h.isOk ? h.out.trim() : '', dir }
-}
-
-async function repoInfo() {
-  const cwd = await findRepoDir()
-  if (!cwd) return null
-  if (repoCache && repoCache.cwd === cwd) return repoCache
-  const r = await run(
-    ['gh', 'repo', 'view', '--json', 'nameWithOwner,squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed'],
-    undefined,
-    60_000,
-    cwd,
-  )
-  if (!r.isOk) return null
-  const j = parseJson<{
-    nameWithOwner: string
-    squashMergeAllowed: boolean
-    mergeCommitAllowed: boolean
-    rebaseMergeAllowed: boolean
-  }>(r.out)
-  if (!j) return null
-  const methods: string[] = []
-  if (j.squashMergeAllowed) methods.push('squash')
-  if (j.mergeCommitAllowed) methods.push('merge')
-  if (j.rebaseMergeAllowed) methods.push('rebase')
-  repoCache = { cwd, repo: j.nameWithOwner, methods }
-  return repoCache
-}
-
 async function me() {
   if (meCache) return meCache
   const r = await gh(['api', 'user', '--jq', '.login'])
   if (r.isOk) meCache = r.out.trim()
   return meCache ?? ''
+}
+
+// ---------------------------------------------------------------- the chat's repos
+//
+// "The current repo" is every GitHub repository this chat works with: the
+// session's folder (or a repository in one of its direct subfolders), folders
+// added to the session, and the repositories its tool calls reached (a file
+// path inside a clone, `git -C <dir>`, `-R owner/repo`, a github.com URL).
+
+type ChatRepo = { repo: string; dir?: string }
+
+const SEP = '/'
+const norm = (p: string) => p.replace(/\\/g, SEP).replace(/\/+$/, '')
+const parentOf = (p: string) => {
+  const i = p.lastIndexOf(SEP)
+  return i > 0 && !/^[A-Za-z]:$/.test(p) ? p.slice(0, i) : null
+}
+
+const rootCache = new Map<string, string | null>() // folder -> git root or null
+const dirRepoCache = new Map<string, string | null>() // git root -> owner/repo
+const nameCache = new Map<string, string | null>() // owner/repo as written -> canonical
+
+async function gitRootOf(path: string): Promise<string | null> {
+  const start = norm(path)
+  const walked: string[] = []
+  let dir: string | null = start
+  let found: string | null = null
+  for (let depth = 0; dir && depth < 12; depth++) {
+    const known = rootCache.get(dir)
+    if (known !== undefined) {
+      found = known
+      break
+    }
+    walked.push(dir)
+    let isRepo = false
+    try {
+      isRepo = await io().exists(dir + SEP + '.git')
+    } catch {
+      isRepo = false
+    }
+    if (isRepo) {
+      found = dir
+      break
+    }
+    dir = parentOf(dir)
+  }
+  for (const w of walked) rootCache.set(w, found)
+  return found
+}
+
+async function repoOfDir(dir: string): Promise<string | null> {
+  const known = dirRepoCache.get(dir)
+  if (known !== undefined) return known
+  const r = await run(['gh', 'repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], undefined, 30_000, dir)
+  const repo = r.isOk && r.out.trim() ? r.out.trim() : null
+  dirRepoCache.set(dir, repo)
+  return repo
+}
+
+async function canonicalRepo(name: string): Promise<string | null> {
+  const known = nameCache.get(name.toLowerCase())
+  if (known !== undefined) return known
+  const r = await gh(['repo', 'view', name, '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], undefined, 30_000)
+  const repo = r.isOk && r.out.trim() ? r.out.trim() : null
+  nameCache.set(name.toLowerCase(), repo)
+  return repo
+}
+
+const PATH_RE = /(?:"([A-Za-z]:[\\/][^"]+)"|'([A-Za-z]:[\\/][^']+)'|([A-Za-z]:[\\/][^\s"'`|;&<>*?]+)|(?:^|[\s"'=])\/([a-zA-Z])\/([^\s"'`|;&<>*?]+))/g
+const NAME_RE = /(?:-R|--repo)[ =]["']?([\w.-]+\/[\w.-]+)|github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?(?=[/\s"'#?)]|$)/g
+
+function scanText(text: string, paths: Set<string>, names: Set<string>) {
+  for (const m of text.matchAll(PATH_RE)) {
+    const p = m[1] ?? m[2] ?? m[3] ?? (m[4] && m[5] ? `${m[4].toUpperCase()}:/${m[5]}` : undefined)
+    if (p) paths.add(norm(p))
+  }
+  for (const m of text.matchAll(NAME_RE)) {
+    const n = m[1] ?? (m[2] && m[3] ? `${m[2]}/${m[3]}` : undefined)
+    if (n) names.add(n)
+  }
+}
+
+type ToolUseLike = { tool: string; input: Record<string, unknown> }
+
+function scanToolUse(use: ToolUseLike, paths: Set<string>, names: Set<string>) {
+  for (const key of ['file_path', 'path', 'notebook_path']) {
+    const v = use.input[key]
+    if (typeof v === 'string' && /^([A-Za-z]:)?[\\/]/.test(v)) paths.add(norm(v))
+  }
+  for (const key of ['command', 'cwd']) {
+    const v = use.input[key]
+    if (typeof v === 'string') scanText(v, paths, names)
+  }
+}
+
+async function discoverRepos(): Promise<ChatRepo[]> {
+  const cwd = norm(await io().cwd())
+  const paths = new Set<string>()
+  const names = new Set<string>()
+  const ordered: string[] = [] // dirs whose repo goes first: the session's own
+
+  // 1. The session's folder, else the repositories in its direct subfolders.
+  const own = await gitRootOf(cwd)
+  if (own) ordered.push(own)
+  else {
+    try {
+      for (const d of (await io().listDirs(cwd)).filter(d => !d.startsWith('.')).sort().slice(0, 50))
+        if (await io().exists(cwd + SEP + d + SEP + '.git')) ordered.push(cwd + SEP + d)
+    } catch {
+      // unreadable folder: nothing there
+    }
+  }
+  // 2. Folders added to the session.
+  for (const d of await io().addedDirs()) paths.add(norm(d))
+  // 3. What the chat's tool calls touched.
+  try {
+    for (const msg of await io().messages()) for (const use of msg.toolUses) scanToolUse(use, paths, names)
+  } catch {
+    // no transcript readable: the folders above stand
+  }
+
+  const roots = new Set<string>(ordered)
+  for (const p of [...paths].slice(0, 300)) {
+    const root = await gitRootOf(p)
+    if (root) roots.add(root)
+  }
+
+  const out: ChatRepo[] = []
+  const seen = new Set<string>()
+  for (const dir of roots) {
+    const repo = await repoOfDir(dir)
+    if (repo && !seen.has(repo.toLowerCase())) {
+      seen.add(repo.toLowerCase())
+      out.push({ repo, dir })
+    }
+  }
+  for (const n of [...names].slice(0, 30)) {
+    if (seen.has(n.toLowerCase())) continue
+    const repo = await canonicalRepo(n)
+    if (repo && !seen.has(repo.toLowerCase())) {
+      seen.add(repo.toLowerCase())
+      out.push({ repo })
+    }
+  }
+  return out
+}
+
+async function branchOf(dir: string) {
+  const [b, h] = await Promise.all([
+    run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], undefined, 10_000, dir),
+    run(['git', 'rev-parse', 'HEAD'], undefined, 10_000, dir),
+  ])
+  if (!b.isOk) return null
+  return { branch: b.out.trim(), head: h.isOk ? h.out.trim() : '' }
+}
+
+const methodCache = new Map<string, string[]>()
+
+async function repoMethods(repo: string) {
+  const known = methodCache.get(repo)
+  if (known) return known
+  const r = await gh(['repo', 'view', repo, '--json', 'squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed'])
+  const j = r.isOk
+    ? parseJson<{ squashMergeAllowed: boolean; mergeCommitAllowed: boolean; rebaseMergeAllowed: boolean }>(r.out)
+    : null
+  if (!j) return ['squash', 'merge', 'rebase']
+  const methods: string[] = []
+  if (j.squashMergeAllowed) methods.push('squash')
+  if (j.mergeCommitAllowed) methods.push('merge')
+  if (j.rebaseMergeAllowed) methods.push('rebase')
+  methodCache.set(repo, methods)
+  return methods
 }
 
 // ---------------------------------------------------------------- CI
@@ -283,8 +398,9 @@ function isHandled(pr: GhListPr, login: string, isRequested: boolean) {
   return !!last && last.commit?.oid === pr.headRefOid
 }
 
-function itemOf(pr: GhListPr, reason: PrPanelReason): PrPanelItem {
+function itemOf(pr: GhListPr, repo: string, reason: PrPanelReason): PrPanelItem {
   return {
+    repo,
     number: pr.number,
     title: pr.title,
     author: pr.author?.login ?? '?',
@@ -295,62 +411,21 @@ function itemOf(pr: GhListPr, reason: PrPanelReason): PrPanelItem {
   }
 }
 
-async function loadList(isQuiet = false) {
-  const token = ++listToken
-  await loadListCore(token, isQuiet)
-}
-
-async function loadListCore(token: number, isQuiet: boolean) {
-  if (!isQuiet) await io().list(l => ({ ...l, status: 'loading' }))
-
-  const git = await gitState()
-  if (!git) {
-    if (token === listToken)
-      await io().list(() => ({
-        status: 'norepo',
-        error: 'Kein Git-Repository im Ordner der Session oder in seinen Unterordnern.',
-        mergeMethods: [],
-        items: [],
-      }))
-    return
-  }
-  lastGitKey = `${git.branch}@${git.head}`
-
-  const [info, login] = await Promise.all([repoInfo(), me()])
-  if (!info) {
-    if (token === listToken)
-      await io().list(() => ({
-        status: 'norepo',
-        branch: git.branch,
-        error: 'Kein GitHub-Repository gefunden (gh repo view schlug fehl).',
-        mergeMethods: [],
-        items: [],
-      }))
-    return
-  }
-
-  const R = ['-R', info.repo]
+// One repository's PRs: its checked-out branch's first, then those asking for
+// my review, mine, and those with commits after my review.
+async function loadRepo(chat: ChatRepo, login: string) {
+  const R = ['-R', chat.repo]
+  const git = chat.dir ? await branchOf(chat.dir) : null
   const [cur, req, mine, reviewed] = await Promise.all([
-    git.branch === 'HEAD'
-      ? Promise.resolve<Run>({ isOk: false, out: '', err: '' })
-      : gh(['pr', 'view', git.branch, ...R, '--json', LIST_FIELDS]),
+    git && git.branch !== 'HEAD'
+      ? gh(['pr', 'view', git.branch, ...R, '--json', LIST_FIELDS])
+      : Promise.resolve<Run>({ isOk: false, out: '', err: '' }),
     gh(['pr', 'list', ...R, '--search', 'is:open review-requested:@me', '--limit', '50', '--json', LIST_FIELDS]),
     gh(['pr', 'list', ...R, '--author', '@me', '--state', 'open', '--limit', '50', '--json', LIST_FIELDS]),
     gh(['pr', 'list', ...R, '--search', 'is:open reviewed-by:@me', '--limit', '50', '--json', LIST_FIELDS]),
   ])
-  if (token !== listToken) return
-
   const failed = [req, mine, reviewed].find(r => !r.isOk)
-  if (failed) {
-    await io().list(l => ({
-      ...l,
-      status: 'error',
-      error: firstLine(failed.err),
-      repo: info.repo,
-      branch: git.branch,
-    }))
-    return
-  }
+  if (failed) return { items: [] as PrPanelItem[], error: `${chat.repo}: ${firstLine(failed.err)}`, git }
 
   const requested = parseJson<GhListPr[]>(req.out) ?? []
   const requestedSet = new Set(requested.map(p => p.number))
@@ -359,37 +434,64 @@ async function loadListCore(token: number, isQuiet: boolean) {
   const push = (pr: GhListPr, reason: PrPanelReason) => {
     if (seen.has(pr.number)) return
     seen.add(pr.number)
-    items.push(itemOf(pr, reason))
+    items.push(itemOf(pr, chat.repo, reason))
   }
-
   const current = cur.isOk ? parseJson<GhListPr>(cur.out) : null
-  if (
-    current &&
-    (current.state ?? 'OPEN') === 'OPEN' &&
-    !isHandled(current, login, requestedSet.has(current.number))
-  )
+  if (current && (current.state ?? 'OPEN') === 'OPEN' && !isHandled(current, login, requestedSet.has(current.number)))
     push(current, 'branch')
   else if (current) seen.add(current.number) // merged/closed/handled: stays hidden
   for (const pr of requested) push(pr, 'review')
   for (const pr of parseJson<GhListPr[]>(mine.out) ?? []) push(pr, 'mine')
   for (const pr of parseJson<GhListPr[]>(reviewed.out) ?? [])
     if (!isHandled(pr, login, requestedSet.has(pr.number))) push(pr, 'rereview')
+  return { items, error: undefined, git }
+}
 
+async function loadList(isQuiet = false) {
+  const token = ++listToken
+  if (!isQuiet) await io().list(l => ({ ...l, status: 'loading' }))
+
+  const [repos, login] = await Promise.all([discoverRepos(), me()])
+  if (token !== listToken) return
+  if (repos.length === 0) {
+    lastGitKey = ''
+    await io().list(() => ({
+      status: 'norepo',
+      error: 'Dieser Chat arbeitet (noch) mit keinem GitHub-Repo: weder im Ordner der Session noch in seinen Unterordnern oder in den bisher benutzten Ordnern.',
+      repos: [],
+      items: [],
+    }))
+    return
+  }
+
+  const results = await Promise.all(repos.map(r => loadRepo(r, login)))
+  if (token !== listToken) return
+  const first = results[0]?.git
+  lastGitKey = await gitKey(repos)
+  const items = results.flatMap(r => r.items)
+  const errors = results.flatMap(r => (r.error ? [r.error] : []))
   await io().list(() => ({
-    status: 'ready',
-    repo: info.repo,
-    branch: git.branch,
-    head: git.head,
+    status: errors.length && items.length === 0 ? 'error' : 'ready',
+    error: errors.length ? errors.join(' · ') : undefined,
+    repo: repos[0]?.repo,
+    branch: first?.branch,
+    head: first?.head,
     me: login,
-    mergeMethods: info.methods,
+    repos: repos.map(r => r.repo),
     items,
     updatedAt: new Date().toISOString(),
   }))
-  await io().ui(u =>
-    info.methods.length && !info.methods.includes(u.mergeMethod)
-      ? { ...u, mergeMethod: info.methods[0] ?? 'squash' }
-      : u,
+}
+
+// Branch and commit of every local clone, so a switch anywhere reloads.
+async function gitKey(repos: ChatRepo[]) {
+  const parts = await Promise.all(
+    repos.map(async r => {
+      const g = r.dir ? await branchOf(r.dir) : null
+      return `${r.repo}=${g ? `${g.branch}@${g.head}` : ''}`
+    }),
   )
+  return parts.join('|')
 }
 
 // ---------------------------------------------------------------- detail
@@ -473,26 +575,26 @@ function splitDiff(diff: string): Map<string, { patch: string; isBinary: boolean
   return files
 }
 
-async function loadDetail(num: number, isQuiet = false) {
+async function loadDetail(repo: string, num: number, isQuiet = false) {
   const token = ++detailToken
-  const info = await repoInfo()
-  if (!info) return
   if (!isQuiet)
     await io().detail(d =>
-      d.number === num ? { ...d, status: 'loading' } : { number: num, status: 'loading' },
+      d.number === num && d.repo === repo ? { ...d, status: 'loading' } : { repo, number: num, status: 'loading' },
     )
 
-  const [owner, name] = info.repo.split('/')
+  const [owner, name] = repo.split('/')
   const [view, diff, threads] = await Promise.all([
-    gh(['pr', 'view', String(num), '-R', info.repo, '--json', DETAIL_FIELDS]),
-    gh(['pr', 'diff', String(num), '-R', info.repo, '--color', 'never'], undefined, 120_000),
+    gh(['pr', 'view', String(num), '-R', repo, '--json', DETAIL_FIELDS]),
+    gh(['pr', 'diff', String(num), '-R', repo, '--color', 'never'], undefined, 120_000),
     graphql(THREADS_QUERY, { owner, name, number: num }),
   ])
+  const mergeMethods = await repoMethods(repo)
   if (token !== detailToken) return
 
   const j = view.isOk ? parseJson<GhDetail>(view.out) : null
   if (!j) {
     await io().detail(() => ({
+      repo,
       number: num,
       status: 'error',
       error: firstLine(view.err || 'Antwort von gh nicht lesbar'),
@@ -527,6 +629,8 @@ async function loadDetail(num: number, isQuiet = false) {
 
   const checks = (j.statusCheckRollup ?? []).map(checkOf)
   const pr: PrPanelPr = {
+    repo,
+    mergeMethods,
     number: j.number,
     title: j.title,
     body: j.body ?? '',
@@ -559,7 +663,7 @@ async function loadDetail(num: number, isQuiet = false) {
     files,
     diffError: diff.isOk ? undefined : firstLine(diff.err),
   }
-  await io().detail(() => ({ number: num, status: 'ready', pr }))
+  await io().detail(() => ({ repo, number: num, status: 'ready', pr }))
   void summarize(pr, false)
 }
 
@@ -567,6 +671,7 @@ async function loadDetail(num: number, isQuiet = false) {
 
 function summaryKey(pr: PrPanelPr) {
   return [
+    pr.repo,
     pr.number,
     pr.comments.length,
     pr.reviews.filter(r => r.body.trim()).length,
@@ -625,12 +730,12 @@ async function summarize(pr: PrPanelPr, isForced: boolean) {
 async function refreshAll(isQuiet: boolean) {
   await loadList(isQuiet)
   const d = await io().getDetail()
-  if (d.number !== null) await loadDetail(d.number, isQuiet)
+  if (d.number !== null && d.repo) await loadDetail(d.repo, d.number, isQuiet)
 }
 
 async function checkGit() {
-  const git = await gitState()
-  const key = git ? `${git.branch}@${git.head}` : ''
+  const repos = await discoverRepos()
+  const key = await gitKey(repos)
   if (key !== lastGitKey) {
     lastGitKey = key
     await refreshAll(true)
@@ -661,8 +766,9 @@ async function act(label: string, work: () => Promise<Run>, okText: string) {
   }
 }
 
+// Actions run from the detail view, on the repository of the PR shown there.
 async function repoName() {
-  return (await repoInfo())?.repo ?? ''
+  return (await io().getDetail()).repo ?? ''
 }
 
 const actions = {
@@ -844,6 +950,15 @@ export const register: Register = on => {
       cwd: () => $.session.cwd(),
       listDirs: async path => (await $.fs.list(path)).filter(entry => entry.kind === 'dir').map(entry => entry.name),
       exists: path => $.fs.exists(path),
+      addedDirs: async () => {
+        try {
+          const { value } = await $.state.get({ plugin: 'engine', key: 'rules' } as const)
+          return (value?.directories ?? []).map(d => d.path)
+        } catch {
+          return []
+        }
+      },
+      messages: () => $.session.messages(),
       complete: request => $.model.complete(request),
       after: (ms, fn) => {
         $.clock.after(ms, fn)
@@ -890,8 +1005,9 @@ export const register: Register = on => {
     const header = (
       <Box flexDirection="row" justifyContent="space-between">
         <Text dimColor wrap="truncate-end">
-          {list.repo ?? '…'}
-          {list.branch ? ` · ⎇ ${list.branch}` : ''}
+          {list.repos.length > 1
+            ? `${list.repos.length} Repos dieses Chats`
+            : `${list.repo ?? '…'}${list.branch ? ` · ⎇ ${list.branch}` : ''}`}
         </Text>
         <Button key="refresh" plain onPress={() => void refreshAll(false)}>
           {list.status === 'loading' || detail.status === 'loading' ? '⟳ lädt…' : '⟳ Neu laden'}
@@ -915,25 +1031,30 @@ export const register: Register = on => {
           <Text color={list.status === 'error' ? 'error' : 'inactive'}>{list.error}</Text>
         ) : list.items.length === 0 ? (
           <Text dimColor>
-            {list.status === 'ready' ? `Keine offenen PRs für dich in ${list.repo ?? 'diesem Repo'}. ✓` : 'Lade PRs…'}
+            {list.status === 'ready'
+              ? `Keine offenen PRs für dich in ${list.repos.join(', ') || 'diesem Repo'}. ✓`
+              : 'Lade PRs…'}
           </Text>
         ) : (
           list.items.map((item, i) => {
-            const isNewGroup = i === 0 || list.items[i - 1]?.reason !== item.reason
+            const prev = list.items[i - 1]
+            const isNewRepo = list.repos.length > 1 && prev?.repo !== item.repo
+            const isNewGroup = isNewRepo || prev?.reason !== item.reason
             return (
-              <Box key={`row-${item.number}`} flexDirection="column" marginTop={isNewGroup && i > 0 ? 1 : 0}>
+              <Box key={`row-${item.repo}-${item.number}`} flexDirection="column" marginTop={isNewGroup && i > 0 ? 1 : 0}>
+                {isNewRepo && <Text bold>{item.repo}</Text>}
                 {isNewGroup && (
                   <Text dimColor size="caption">
                     {REASON_LABEL[item.reason]}
                   </Text>
                 )}
                 <Button
-                  key={`pr-${item.number}`}
+                  key={`pr-${item.repo}-${item.number}`}
                   plain
                   onPress={async () => {
                     await setUi(u => ({ ...UI_INITIAL, mergeMethod: u.mergeMethod, seq: u.seq + 1 }))
-                    await update($, detailAtom, (): PrPanelDetail => ({ number: item.number, status: 'loading' }))
-                    void loadDetail(item.number)
+                    await update($, detailAtom, (): PrPanelDetail => ({ repo: item.repo, number: item.number, status: 'loading' }))
+                    void loadDetail(item.repo, item.number)
                   }}
                 >
                   <Text color={CI_COLOR[item.ci]}>{CI_ICON[item.ci]}</Text> <Text dimColor>#{item.number}</Text>{' '}
@@ -950,6 +1071,7 @@ export const register: Register = on => {
           {header}
           {flashRow}
           <Box flexDirection="column">{rows}</Box>
+          {list.status === 'ready' && list.error && <Text color="warning">⚠ {list.error}</Text>}
           {list.updatedAt && <Text dimColor size="caption">Aktualisiert {ago(list.updatedAt)}</Text>}
         </Box>
       )
@@ -962,7 +1084,7 @@ export const register: Register = on => {
         plain
         onPress={async () => {
           detailToken++
-          await update($, detailAtom, (): PrPanelDetail => ({ number: null, status: 'idle' }))
+          await update($, detailAtom, (): PrPanelDetail => ({ repo: null, number: null, status: 'idle' }))
           await setUi(u => ({ ...u, confirm: null, lineTarget: null }))
         }}
       >
@@ -992,7 +1114,7 @@ export const register: Register = on => {
     const passed = pr.checks.filter(c => c.state === 'pass' || c.state === 'skip')
     const openThreads = pr.threads.filter(t => !t.isResolved)
     const doneThreads = pr.threads.filter(t => t.isResolved)
-    const methods = list.mergeMethods.length ? list.mergeMethods : ['squash', 'merge', 'rebase']
+    const methods = pr.mergeMethods.length ? pr.mergeMethods : ['squash', 'merge', 'rebase']
     const method = methods.includes(ui.mergeMethod) ? ui.mergeMethod : methods[0] ?? 'squash'
     const isMine = !!list.me && pr.author === list.me
 
@@ -1185,7 +1307,7 @@ export const register: Register = on => {
             #{pr.number} {pr.title}
           </Text>
           <Text dimColor>
-            @{pr.author} · {pr.headRefName} → {pr.baseRefName}
+            {pr.repo} · @{pr.author} · {pr.headRefName} → {pr.baseRefName}
             {pr.isDraft ? ' · Entwurf' : ''}
             {!isOpen ? ` · ${pr.state === 'MERGED' ? 'gemergt' : 'geschlossen'}` : ''}
           </Text>
