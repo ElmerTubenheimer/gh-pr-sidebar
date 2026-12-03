@@ -21,6 +21,7 @@ export type PrPanelList = {
   me?: string
   mergeMethods: string[]
   items: PrPanelItem[]
+  elsewhere?: { repo: string; number: number; title: string }[]
   updatedAt?: string
 }
 

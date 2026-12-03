@@ -53,6 +53,7 @@ const DIFF = [
 ].join('\n')
 
 const calls: string[][] = []
+let isEmptyRepo = false
 
 function fakeGh(argv: readonly string[]) {
   calls.push([...argv])
@@ -69,6 +70,14 @@ function fakeGh(argv: readonly string[]) {
       }),
     )
   if (a.startsWith('gh api user')) return ok('me\n')
+  if (a.startsWith('gh search prs'))
+    return ok(
+      JSON.stringify([
+        { repository: { nameWithOwner: 'acme/app' }, number: 99, title: 'same repo' },
+        { repository: { nameWithOwner: 'me/other' }, number: 2, title: 'Protokoll 0.3' },
+      ]),
+    )
+  if (isEmptyRepo && a.startsWith('gh pr')) return ok(a.startsWith('gh pr view') ? '' : '[]')
   if (a.startsWith('gh pr view feature-x')) return ok(JSON.stringify(pr(10, 'me')))
   if (a.includes('review-requested:@me'))
     return ok(JSON.stringify([pr(20, 'bob', { statusCheckRollup: red, mergeable: 'CONFLICTING' })]))
@@ -174,4 +183,23 @@ test('list, detail, warnings and confirmed merge', async ($, on) => {
     await ui.press({ key: 'back' })
     await ui.unmount()
   }
+})
+
+test('an empty repo says which repo and points at open PRs elsewhere', async ($, on) => {
+  isEmptyRepo = true
+  on('command.register', () => ({ value: { command: 'prs' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('process.run', (_, e) => fakeGh(e.argv))
+
+  await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'refresh' })
+
+  expect(await ui.find({ type: 'Text', text: /Keine offenen PRs für dich in acme\/app/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /me\/other #2/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /same repo/ })).toBeFalsy()
+  await ui.unmount()
+  isEmptyRepo = false
 })

@@ -73,6 +73,7 @@ type Io = {
   detail: (fn: (v: PrPanelDetail) => PrPanelDetail) => Promise<unknown>
   summary: (fn: (v: PrPanelSummary) => PrPanelSummary) => Promise<unknown>
   ui: (fn: (v: PrPanelUi) => PrPanelUi) => Promise<unknown>
+  getList: () => Promise<PrPanelList>
   getDetail: () => Promise<PrPanelDetail>
   getSummary: () => Promise<PrPanelSummary>
   getUi: () => Promise<PrPanelUi>
@@ -268,6 +269,25 @@ function itemOf(pr: GhListPr, reason: PrPanelReason): PrPanelItem {
 
 async function loadList(isQuiet = false) {
   const token = ++listToken
+  await loadListCore(token, isQuiet)
+  if (token !== listToken) return
+  const list = await io().getList()
+  if (list.items.length > 0 || list.status === 'error') {
+    if (list.elsewhere) await io().list(l => ({ ...l, elsewhere: undefined }))
+    return
+  }
+  // Nothing here: point at open PRs of mine in other repositories.
+  const r = await gh(['search', 'prs', '--involves', '@me', '--state', 'open', '--limit', '20', '--json', 'repository,number,title'])
+  if (token !== listToken || !r.isOk) return
+  const found = parseJson<{ repository?: { nameWithOwner?: string }; number: number; title: string }[]>(r.out) ?? []
+  const elsewhere = found
+    .map(p => ({ repo: p.repository?.nameWithOwner ?? '?', number: p.number, title: p.title }))
+    .filter(p => p.repo !== list.repo)
+    .slice(0, 8)
+  await io().list(l => ({ ...l, elsewhere }))
+}
+
+async function loadListCore(token: number, isQuiet: boolean) {
   if (!isQuiet) await io().list(l => ({ ...l, status: 'loading' }))
 
   const git = await gitState()
@@ -817,6 +837,7 @@ export const register: Register = on => {
       detail: fn => update($, detailAtom, fn),
       summary: fn => update($, summaryAtom, fn),
       ui: fn => update($, uiAtom, fn),
+      getList: () => read($, listAtom),
       getDetail: () => read($, detailAtom),
       getSummary: () => read($, summaryAtom),
       getUi: () => read($, uiAtom),
@@ -878,7 +899,9 @@ export const register: Register = on => {
         list.status === 'norepo' || list.status === 'error' ? (
           <Text color={list.status === 'error' ? 'error' : 'inactive'}>{list.error}</Text>
         ) : list.items.length === 0 ? (
-          <Text dimColor>{list.status === 'ready' ? 'Nichts zu tun. ✓' : 'Lade PRs…'}</Text>
+          <Text dimColor>
+            {list.status === 'ready' ? `Keine offenen PRs für dich in ${list.repo ?? 'diesem Repo'}. ✓` : 'Lade PRs…'}
+          </Text>
         ) : (
           list.items.map((item, i) => {
             const isNewGroup = i === 0 || list.items[i - 1]?.reason !== item.reason
@@ -912,6 +935,18 @@ export const register: Register = on => {
           {header}
           {flashRow}
           <Box flexDirection="column">{rows}</Box>
+          {list.elsewhere && list.elsewhere.length > 0 && (
+            <Box flexDirection="column">
+              <Text dimColor size="caption">
+                Offen in anderen Repos (Session dort starten, um sie hier zu sehen):
+              </Text>
+              {list.elsewhere.map(p => (
+                <Text dimColor wrap="truncate-end">
+                  {p.repo} #{p.number} {p.title}
+                </Text>
+              ))}
+            </Box>
+          )}
           {list.updatedAt && <Text dimColor size="caption">Aktualisiert {ago(list.updatedAt)}</Text>}
         </Box>
       )
