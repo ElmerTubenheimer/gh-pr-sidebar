@@ -39,3 +39,7 @@ In der Desktop-App, wo `/plugin` nicht läuft: auf das + neben dem Eingabefeld k
 ## Benutzung
 
 Das Fenster öffnet sich beim Start einer Session von selbst, sofern genug Platz ist. Sonst öffnet `/prs` es.
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE).
