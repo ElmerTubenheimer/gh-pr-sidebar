@@ -12,7 +12,7 @@ Ein Mod für Claude Code, der ein Seitenfenster „Pull Requests“ öffnet. Er 
   So sieht jeder Chat seine eigenen Code-Repos und ein gemeinsames Abstimmungs-Repo, sobald er damit gearbeitet hat.
 - **Abgearbeitet:** Gemergte und geschlossene PRs verschwinden. Ebenso PRs, bei denen dein letztes Approve oder Request changes auf dem aktuellen Stand liegt. Kommen neue Commits oder wird dein Review erneut angefragt, erscheinen sie wieder.
 - **Automatisch aktuell:** Die Liste lädt neu, wenn sich Branch oder Commit ändern. Den Stand der PRs holt der Mod alle 90 s neu, dazu gibt es einen Knopf „Neu laden“.
-- **Detailansicht:** Beschreibung, CI-Status, eine Zusammenfassung der Kommentare durch Claude (offene Punkte zuerst), Review-Threads und der Diff, pro Datei einklappbar.
+- **Detailansicht wie auf GitHub:** oben der Merge-Kasten mit Status („Bereit zum Mergen“, „Konflikte“, „Checks laufen noch“ …), aufklappbaren Feldern für Checks, Kommentare und Approvals und dem Merge-Knopf. Darunter die Beschreibung als Karte, direkt bearbeitbar (✎, ebenso der Titel), eine Zusammenfassung der Kommentare durch Claude (offene Punkte zuerst), die Review-Threads und der Diff, pro Datei einklappbar.
 
 ## Aktionen
 

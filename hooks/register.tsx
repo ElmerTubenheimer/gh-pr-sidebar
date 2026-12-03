@@ -39,7 +39,7 @@ const listAtom = atom(
 const detailAtom = atom(
   { plugin: 'pr-panel', key: 'detail' } as const,
   { repo: null, number: null, status: 'idle' } as PrPanelDetail,
-  { shape: 'detail-2' },
+  { shape: 'detail-3' },
 )
 const summaryAtom = atom(
   { plugin: 'pr-panel', key: 'summary' } as const,
@@ -53,13 +53,15 @@ const UI_INITIAL: PrPanelUi = {
   confirm: null,
   mergeMethod: 'squash',
   showResolved: false,
-  showBody: false,
-  showPassedChecks: false,
+  showChecks: false,
+  showApprovals: false,
+  editBody: false,
+  editTitle: false,
   showChangesForm: false,
   seq: 0,
 }
 const uiAtom = atom({ plugin: 'pr-panel', key: 'ui' } as const, UI_INITIAL, {
-  shape: 'ui-1',
+  shape: 'ui-2',
 })
 
 // What the helpers reach the engine through: closures built in session.start
@@ -507,6 +509,7 @@ type GhDetail = {
   headRefName: string
   baseRefName: string
   headRefOid: string
+  createdAt?: string
   mergeable: string
   mergeStateStatus: string
   reviewDecision: string
@@ -517,7 +520,7 @@ type GhDetail = {
 }
 
 const DETAIL_FIELDS =
-  'number,title,body,author,url,state,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews,files'
+  'createdAt,number,title,body,author,url,state,isDraft,headRefName,baseRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews,files'
 
 const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){ pullRequest(number:$number){
@@ -631,6 +634,7 @@ async function loadDetail(repo: string, num: number, isQuiet = false) {
   const pr: PrPanelPr = {
     repo,
     mergeMethods,
+    createdAt: j.createdAt ?? '',
     number: j.number,
     title: j.title,
     body: j.body ?? '',
@@ -758,7 +762,7 @@ async function act(label: string, work: () => Promise<Run>, okText: string) {
   await io().ui(u => ({ ...u, busy: label, flash: undefined }))
   const r = await work()
   if (r.isOk) {
-    await io().ui(u => ({ ...u, seq: u.seq + 1, lineTarget: null, confirm: null, showChangesForm: false }))
+    await io().ui(u => ({ ...u, seq: u.seq + 1, lineTarget: null, confirm: null, showChangesForm: false, editBody: false, editTitle: false }))
     await flash(true, okText)
     await refreshAll(true)
   } else {
@@ -826,6 +830,15 @@ const actions = {
         ),
       'Thread als erledigt markiert.',
     )
+  },
+  editBody: async (num: number, body: string) => {
+    const repo = await repoName()
+    await act('Beschreibung speichern', () => gh(['pr', 'edit', String(num), '-R', repo, '--body-file', '-'], body), 'Beschreibung gespeichert.')
+  },
+  editTitle: async (num: number, title: string) => {
+    if (!title.trim()) return
+    const repo = await repoName()
+    await act('Titel speichern', () => gh(['pr', 'edit', String(num), '-R', repo, '--title', title.trim()]), 'Titel gespeichert.')
   },
   approve: async (num: number) => {
     const repo = await repoName()
@@ -937,7 +950,8 @@ function ago(iso?: string) {
   const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000))
   if (s < 60) return 'gerade eben'
   if (s < 3600) return `vor ${Math.round(s / 60)} min`
-  return `vor ${Math.round(s / 3600)} h`
+  if (s < 48 * 3600) return `vor ${Math.round(s / 3600)} h`
+  return `vor ${Math.round(s / 86400)} Tagen`
 }
 
 // ---------------------------------------------------------------- register
@@ -1296,55 +1310,188 @@ export const register: Register = on => {
       </Box>
     )
 
+    // GitHub's merge box: one status line, the three summaries, the button.
+    const latestByAuthor = new Map<string, string>()
+    for (const r of [...pr.reviews].sort((a, b) => a.at.localeCompare(b.at)))
+      if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED' || r.state === 'DISMISSED')
+        latestByAuthor.set(r.author, r.state)
+    const approvers = [...latestByAuthor].filter(([, s]) => s === 'APPROVED').map(([a]) => a)
+    const blockers = [...latestByAuthor].filter(([, s]) => s === 'CHANGES_REQUESTED').map(([a]) => a)
+    const commentCount =
+      pr.comments.length + pr.reviews.filter(r => r.body.trim()).length + pr.threads.reduce((n, t) => n + t.comments.length, 0)
+    const status: { color: 'success' | 'error' | 'warning' | 'inactive'; icon: string; title: string; sub: string } =
+      pr.mergeable === 'CONFLICTING' || pr.mergeState === 'DIRTY'
+        ? { color: 'error', icon: '✗', title: 'Konflikte', sub: `Mit ${pr.baseRefName} zusammenführen, bevor gemergt wird.` }
+        : failed.length
+          ? { color: 'error', icon: '✗', title: 'Checks fehlgeschlagen', sub: `${failed.length} von ${pr.checks.length} Checks rot.` }
+          : pr.isDraft
+            ? { color: 'inactive', icon: '◌', title: 'Entwurf', sub: 'Erst als bereit markieren, dann mergen.' }
+            : pending.length
+              ? { color: 'warning', icon: '●', title: 'Checks laufen noch', sub: `${pending.length} von ${pr.checks.length} Checks sind nicht fertig.` }
+              : blockers.length
+                ? { color: 'warning', icon: '●', title: 'Änderungen angefordert', sub: `von ${blockers.map(b => '@' + b).join(', ')}` }
+                : pr.mergeState === 'BLOCKED'
+                  ? { color: 'warning', icon: '●', title: 'Merge blockiert', sub: 'Branch-Schutz: Review oder Checks fehlen.' }
+                  : pr.mergeState === 'BEHIND'
+                    ? { color: 'warning', icon: '●', title: `Hinter ${pr.baseRefName}`, sub: 'Der Branch ist nicht auf dem neuesten Stand.' }
+                    : pr.mergeable === 'UNKNOWN'
+                      ? { color: 'warning', icon: '●', title: 'Mergebarkeit wird geprüft', sub: 'GitHub rechnet noch.' }
+                      : { color: 'success', icon: '✓', title: 'Bereit zum Mergen', sub: 'Alle Voraussetzungen sind erfüllt.' }
+    const methodLabel = (m: string) => (m === 'squash' ? 'Squash' : m === 'merge' ? 'Merge-Commit' : 'Rebase')
+
+    const mergeBox = (
+      <Box key="mergebox" flexDirection="column" borderStyle="round" borderColor={status.color} paddingX={1} gap={1}>
+        <Box flexDirection="column">
+          <Text bold color={status.color} size="heading">
+            {status.icon} {status.title}
+          </Text>
+          <Text dimColor>{status.sub}</Text>
+        </Box>
+        <Box flexDirection="row" gap={2} flexWrap="wrap">
+          <Button key="cell-checks" plain onPress={() => setUi(u => ({ ...u, showChecks: !u.showChecks }))}>
+            <Text bold>Checks</Text>{' '}
+            <Text color={CI_COLOR[pr.ci]}>
+              {pr.checks.length === 0
+                ? 'keine'
+                : `${CI_ICON[pr.ci]} ${passed.length}/${pr.checks.length}`}
+            </Text>{' '}
+            {ui.showChecks ? '▾' : '▸'}
+          </Button>
+          <Text>
+            <Text bold>Kommentare</Text> {commentCount}
+            {openThreads.length ? <Text color="warning"> · {openThreads.length} offen</Text> : ''}
+          </Text>
+          <Button key="cell-approvals" plain onPress={() => setUi(u => ({ ...u, showApprovals: !u.showApprovals }))}>
+            <Text bold>Approvals</Text> <Text color={approvers.length ? 'success' : 'inactive'}>{approvers.length}</Text>
+            {blockers.length ? <Text color="warning"> · {blockers.length} ✎</Text> : ''} {ui.showApprovals ? '▾' : '▸'}
+          </Button>
+        </Box>
+        {ui.showChecks && (
+          <Box flexDirection="column">
+            {pr.checks.length === 0 && <Text dimColor>Keine Checks für diesen Stand.</Text>}
+            {[...failed, ...pending, ...passed].map(c => (
+              <Text
+                color={c.state === 'fail' ? 'error' : c.state === 'pending' ? 'warning' : undefined}
+                dimColor={c.state === 'pass' || c.state === 'skip'}
+                wrap="truncate-end"
+              >
+                {c.state === 'fail' ? '✗' : c.state === 'pending' ? '●' : c.state === 'pass' ? '✓' : '–'} {c.name}
+              </Text>
+            ))}
+          </Box>
+        )}
+        {ui.showApprovals && (
+          <Box flexDirection="column">
+            {latestByAuthor.size === 0 && <Text dimColor>Noch kein Review.</Text>}
+            {[...latestByAuthor].map(([who, s]) => (
+              <Text color={s === 'APPROVED' ? 'success' : s === 'CHANGES_REQUESTED' ? 'warning' : 'inactive'}>
+                {s === 'APPROVED' ? '✓' : s === 'CHANGES_REQUESTED' ? '✎' : '–'} @{who}{' '}
+                <Text dimColor>{REVIEW_LABEL[s] ?? s.toLowerCase()}</Text>
+              </Text>
+            ))}
+          </Box>
+        )}
+        {isOpen && (
+          <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
+            <Button
+              key="merge"
+              variant="primary"
+              onPress={() => setUi(u => ({ ...u, confirm: { kind: 'merge', method } }))}
+            >
+              Pull Request mergen ({methodLabel(method)})
+            </Button>
+            {methods.length > 1 && (
+              <Select
+                key="method"
+                value={method}
+                options={methods.map(m => ({ value: m, label: methodLabel(m) }))}
+                onSelect={value => void setUi(u => ({ ...u, mergeMethod: value, confirm: null }))}
+              />
+            )}
+          </Box>
+        )}
+        {ui.confirm?.kind === 'merge' && confirmBox}
+      </Box>
+    )
+
+    const descriptionCard = (
+      <Box key="desc" flexDirection="column" borderStyle="round" borderColor="inactive" paddingX={1} gap={1}>
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text dimColor>
+            Erstellt von <Text bold>@{pr.author}</Text> {ago(pr.createdAt)}
+          </Text>
+          {isOpen && (
+            <Button key="edit-body" plain onPress={() => setUi(u => ({ ...u, editBody: !u.editBody }))}>
+              {ui.editBody ? 'Abbrechen' : '✎ Bearbeiten'}
+            </Button>
+          )}
+        </Box>
+        {ui.editBody ? (
+          <Input
+            key="body-edit"
+            autoFocus
+            rows={14}
+            value={pr.body}
+            submitLabel="Beschreibung speichern"
+            onSubmit={value => void actions.editBody(pr.number, value)}
+          />
+        ) : (
+          <Markdown key="body-md" text={pr.body.trim() || '_Keine Beschreibung._'} />
+        )}
+      </Box>
+    )
+
     return (
       <Box flexDirection="column" gap={1}>
         {header}
         {back}
 
-        {/* Kopf */}
+        {/* Titel */}
         <Box flexDirection="column">
-          <Text bold size="title">
-            #{pr.number} {pr.title}
-          </Text>
-          <Text dimColor>
-            {pr.repo} · @{pr.author} · {pr.headRefName} → {pr.baseRefName}
-            {pr.isDraft ? ' · Entwurf' : ''}
-            {!isOpen ? ` · ${pr.state === 'MERGED' ? 'gemergt' : 'geschlossen'}` : ''}
+          {ui.editTitle ? (
+            <Input
+              key="title-edit"
+              autoFocus
+              value={pr.title}
+              submitLabel="Titel speichern"
+              onSubmit={value => void actions.editTitle(pr.number, value)}
+            />
+          ) : (
+            <Box flexDirection="row" justifyContent="space-between">
+              <Text bold size="title">
+                {pr.title} <Text dimColor>#{pr.number}</Text>
+              </Text>
+              {isOpen && (
+                <Button key="edit-title" plain onPress={() => setUi(u => ({ ...u, editTitle: true }))}>
+                  ✎
+                </Button>
+              )}
+            </Box>
+          )}
+          <Text>
+            <Text
+              bold
+              color={isOpen ? (pr.isDraft ? 'inactive' : 'success') : pr.state === 'MERGED' ? 'merged' : 'error'}
+            >
+              {isOpen ? (pr.isDraft ? '◌ Entwurf' : '● Offen') : pr.state === 'MERGED' ? '● Gemergt' : '● Geschlossen'}
+            </Text>
+            <Text dimColor>
+              {' '}
+              @{pr.author} möchte {pr.headRefName} in {pr.baseRefName} mergen · {pr.repo}
+            </Text>
           </Text>
           <Link href={pr.url} label="Auf GitHub öffnen" />
         </Box>
 
-        {/* Status */}
-        <Box flexDirection="column">
-          <Text>
-            <Text color={CI_COLOR[pr.ci]} bold>
-              {CI_ICON[pr.ci]} CI:{' '}
-              {pr.ci === 'pass'
-                ? 'alle Checks grün'
-                : pr.ci === 'fail'
-                  ? `${failed.length} fehlgeschlagen`
-                  : pr.ci === 'pending'
-                    ? `${pending.length} laufen`
-                    : 'keine Checks'}
-            </Text>
-            {pr.reviewDecision ? <Text dimColor> · {REVIEW_LABEL[pr.reviewDecision] ?? pr.reviewDecision}</Text> : ''}
-          </Text>
-          {isOpen &&
-            warnings
-              .filter(w => !w.text.includes('Check'))
-              .map(w => (
-                <Text color={w.level} bold={w.level === 'error'}>
-                  ⚠ {w.text}
-                </Text>
-              ))}
-        </Box>
-
         {flashRow}
 
-        {/* Aktionen */}
+        {isOpen ? mergeBox : null}
+
+        {descriptionCard}
+
+        {/* Review */}
         {isOpen && (
           <Box flexDirection="column" gap={1}>
-            {section('Aktionen')}
             <Box flexDirection="row" gap={1} flexWrap="wrap">
               {!isMine && (
                 <Button key="approve" onPress={() => void actions.approve(pr.number)}>
@@ -1352,36 +1499,14 @@ export const register: Register = on => {
                 </Button>
               )}
               {!isMine && (
-                <Button
-                  key="changes"
-                  onPress={() => setUi(u => ({ ...u, showChangesForm: !u.showChangesForm }))}
-                >
-                  ✎ Request changes
+                <Button key="changes" onPress={() => setUi(u => ({ ...u, showChangesForm: !u.showChangesForm }))}>
+                  ✎ Änderungen anfordern
                 </Button>
               )}
-              <Button
-                key="merge"
-                variant="primary"
-                onPress={() => setUi(u => ({ ...u, confirm: { kind: 'merge', method } }))}
-              >
-                ⇢ Merge ({method})
-              </Button>
               <Button key="close" onPress={() => setUi(u => ({ ...u, confirm: { kind: 'close' } }))}>
                 ✕ Schließen
               </Button>
             </Box>
-            {methods.length > 1 && (
-              <Select
-                key="method"
-                label="Merge-Methode"
-                value={method}
-                options={methods.map(m => ({
-                  value: m,
-                  label: m === 'squash' ? 'Squash' : m === 'merge' ? 'Merge-Commit' : 'Rebase',
-                }))}
-                onSelect={value => void setUi(u => ({ ...u, mergeMethod: value, confirm: null }))}
-              />
-            )}
             {ui.showChangesForm && (
               <Input
                 key={`changes-${ui.seq}`}
@@ -1392,52 +1517,7 @@ export const register: Register = on => {
                 onSubmit={value => void actions.requestChanges(pr.number, value)}
               />
             )}
-            {confirmBox}
-          </Box>
-        )}
-
-        {/* Beschreibung */}
-        <Box flexDirection="column">
-          <Button key="body" plain onPress={() => setUi(u => ({ ...u, showBody: !u.showBody }))}>
-            <Text bold size="heading">
-              {ui.showBody ? '▾' : '▸'} Beschreibung
-            </Text>
-          </Button>
-          {ui.showBody ? (
-            <Markdown key="body-md" text={pr.body.trim() || '_Keine Beschreibung._'} />
-          ) : (
-            <Text dimColor maxLines={2}>
-              {pr.body.trim() || 'Keine Beschreibung.'}
-            </Text>
-          )}
-        </Box>
-
-        {/* CI */}
-        {pr.checks.length > 0 && (
-          <Box flexDirection="column">
-            {section('CI-Status')}
-            {[...failed, ...pending].map(c => (
-              <Text color={c.state === 'fail' ? 'error' : 'warning'} wrap="truncate-end">
-                {c.state === 'fail' ? '✗' : '●'} {c.name}
-              </Text>
-            ))}
-            {passed.length > 0 && (
-              <Button
-                key="passed"
-                plain
-                onPress={() => setUi(u => ({ ...u, showPassedChecks: !u.showPassedChecks }))}
-              >
-                <Text color="success">
-                  {ui.showPassedChecks ? '▾' : '▸'} {passed.length} erfolgreich / übersprungen
-                </Text>
-              </Button>
-            )}
-            {ui.showPassedChecks &&
-              passed.map(c => (
-                <Text dimColor wrap="truncate-end">
-                  {c.state === 'pass' ? '✓' : '–'} {c.name}
-                </Text>
-              ))}
+            {ui.confirm?.kind === 'close' && confirmBox}
           </Box>
         )}
 

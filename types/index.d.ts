@@ -55,6 +55,7 @@ export type PrPanelReview = { author: string; state: string; body: string; at: s
 export type PrPanelPr = {
   repo: string
   mergeMethods: string[]
+  createdAt: string
   number: number
   title: string
   body: string
@@ -105,8 +106,10 @@ export type PrPanelUi = {
   confirm: null | { kind: 'merge' | 'close'; method?: string }
   mergeMethod: string
   showResolved: boolean
-  showBody: boolean
-  showPassedChecks: boolean
+  showChecks: boolean
+  showApprovals: boolean
+  editBody: boolean
+  editTitle: boolean
   showChangesForm: boolean
   busy?: string
   flash?: { isOk: boolean; text: string }

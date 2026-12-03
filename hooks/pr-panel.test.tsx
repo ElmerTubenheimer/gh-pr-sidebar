@@ -138,6 +138,7 @@ function fakeGh(argv: readonly string[], cwd?: string) {
       }),
     )
   if (a.startsWith('gh pr merge')) return ok('')
+  if (a.startsWith('gh pr edit')) return ok('')
   return fail(`unexpected: ${a}`)
 }
 
@@ -194,15 +195,33 @@ test('list, detail, warnings and confirmed merge', async ($, on) => {
 
     // Detail
     await ui.press({ key: 'pr-acme/app-20' })
-    expect(await ui.find({ type: 'Text', text: /Merge-Konflikte/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /1 fehlgeschlagen/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Mit main zusammenführen/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /Why 3\?/ })).toBeTruthy()
+
+    // GitHub-style merge box: status first, checks fold out
+    expect(await ui.find({ type: 'Text', text: /✗ Konflikte/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /✗ test/ })).toBeFalsy()
+    await ui.press({ key: 'cell-checks' })
+    expect(await ui.find({ type: 'Text', text: /✗ test/ })).toBeTruthy()
+
+    // Description and title are edited in place
+    expect(await ui.find({ type: 'Text', text: /Erstellt von/ })).toBeTruthy()
+    await ui.press({ key: 'edit-body' })
+    calls.length = 0
+    await ui.input({ key: 'body-edit', text: 'Neuer Text' })
+    expect(calls.find(c => c[2] === 'edit')?.slice(0, 7)).toEqual(['gh', 'pr', 'edit', '20', '-R', 'acme/app', '--body-file'])
+    await ui.press({ key: 'edit-title' })
+    calls.length = 0
+    await ui.input({ key: 'title-edit', text: 'Neuer Titel' })
+    expect(calls.find(c => c[2] === 'edit')?.slice(0, 8)).toEqual(['gh', 'pr', 'edit', '20', '-R', 'acme/app', '--title', 'Neuer Titel'])
 
     // Merge only after confirmation
     calls.length = 0
     await ui.press({ key: 'merge' })
     expect(calls.some(c => c.includes('merge'))).toBe(false)
     expect((await ui.find({ type: 'Button', key: 'confirm-yes' }))?.text).toMatch(/Trotzdem mergen/)
+    expect(await ui.find({ type: 'Text', text: /Merge-Konflikte mit main/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /1 Check\(s\) fehlgeschlagen/ })).toBeTruthy()
     await ui.press({ key: 'confirm-yes' })
     const merge = calls.find(c => c[1] === 'pr' && c[2] === 'merge')
     expect(merge?.slice(0, 7)).toEqual(['gh', 'pr', 'merge', '20', '-R', 'acme/app', '--squash'])
