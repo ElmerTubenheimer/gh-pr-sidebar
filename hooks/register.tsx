@@ -25,7 +25,7 @@ import type {
 
 const PANE = 'pr-panel'
 // Keep in step with .claude-plugin/plugin.json.
-const VERSION = '0.4.0'
+const VERSION = '0.4.1'
 const SUMMARY_MODEL = 'haiku'
 const BRANCH_POLL_MS = 15_000
 const LIST_POLL_MS = 90_000
@@ -216,7 +216,16 @@ function scanText(text: string, paths: Set<string>) {
 
 type ToolUseLike = { tool: string; input: Record<string, unknown> }
 
+// Looking only (reading, searching) connects no repository: writing, editing
+// or running a command in a clone does.
+const LOOK_ONLY = new Set(['Read', 'Grep', 'Glob', 'NotebookRead', 'LS'])
+
+// Claude's own folders and app data hold clones (installed plugins, caches)
+// that are never a chat's project.
+const isToolingPath = (p: string) => /\/(\.claude|AppData)(\/|$)/i.test(p)
+
 function scanToolUse(use: ToolUseLike, paths: Set<string>) {
+  if (LOOK_ONLY.has(use.tool)) return
   for (const key of ['file_path', 'path', 'notebook_path']) {
     const v = use.input[key]
     if (typeof v === 'string' && /^([A-Za-z]:)?[\\/]/.test(v)) paths.add(norm(v))
@@ -253,9 +262,9 @@ async function discoverRepos(): Promise<ChatRepo[]> {
   }
 
   const roots = new Set<string>(ordered)
-  for (const p of [...paths].slice(0, 300)) {
+  for (const p of [...paths].filter(p => !isToolingPath(p)).slice(0, 300)) {
     const root = await gitRootOf(p)
-    if (root) roots.add(root)
+    if (root && !isToolingPath(root)) roots.add(root)
   }
 
   const out: ChatRepo[] = []

@@ -59,6 +59,8 @@ const CLONES: Record<string, string> = {
   '/proj/protokoll': 'acme/proto',
   '/pibi': 'acme/pibi',
   '/PiBi-build/proto': 'acme/proto',
+  '/.claude/plugins/marketplaces/sidebar': 'acme/sidebar',
+  '/elsewhere/lib': 'acme/lib',
 }
 const slash = (p: string) => p.split(String.fromCharCode(92)).join('/')
 const cloneOf = (p?: string) =>
@@ -254,6 +256,12 @@ test('the shared repo a chat worked in counts as one of its repos', async ($, on
     { tool: 'Read', input: { file_path: 'C:/PiBi-build/proto/README.md' } },
     // Only named, never worked in: not connected to the chat.
     { tool: 'Bash', input: { command: 'gh pr list -R other/repo && git clone https://github.com/other/repo2' } },
+    // An installed plugin's clone, read through a shell: Claude's own folder.
+    { tool: 'PowerShell', input: { command: 'Get-Content C:\\Users\\me\\.claude\\plugins\\marketplaces\\sidebar\\hooks\\register.tsx' } },
+    { tool: 'Read', input: { file_path: 'C:/Users/me/.claude/plugins/marketplaces/sidebar/README.md' } },
+    // Only looked at, never worked in.
+    { tool: 'Grep', input: { pattern: 'x', path: 'C:/elsewhere/lib' } },
+    { tool: 'Read', input: { file_path: 'C:/elsewhere/lib/index.ts' } },
   ])
   await $.session.start({ cwd: '/pibi', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })

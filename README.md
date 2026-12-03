@@ -7,7 +7,7 @@ Ein Mod für Claude Code, der ein Seitenfenster „Pull Requests“ öffnet. Er 
 - **Nur passende PRs:** zuerst die PR zum aktuellen Branch, dann offene PRs, die dein Review brauchen oder von dir stammen. Und zwar nur aus den Repos, mit denen der Chat arbeitet:
   - das Repo im Ordner der Session, oder, wenn der Ordner selbst keins ist, die Repos in seinen direkten Unterordnern
   - per `/add-dir` hinzugefügte Ordner
-  - lokale Klone, in denen der Chat gearbeitet hat (Pfade in einem Klon, `git -C <ordner>`, `Set-Location <ordner>`). Repos, die in Befehlen nur erwähnt werden (`-R owner/repo`, github.com-Links), zählen nicht.
+  - lokale Klone, in denen der Chat gearbeitet hat (Pfade in einem Klon, `git -C <ordner>`, `Set-Location <ordner>`). Repos, die in Befehlen nur erwähnt werden (`-R owner/repo`, github.com-Links), zählen nicht. Ebenso wenig Klone, die der Chat nur gelesen oder durchsucht hat, und Ordner unter `.claude` oder `AppData` (etwa installierte Plugins).
 
   So sieht jeder Chat seine eigenen Code-Repos und ein gemeinsames Abstimmungs-Repo, sobald er damit gearbeitet hat.
 - **Abgearbeitet:** Gemergte und geschlossene PRs verschwinden. Ebenso PRs, bei denen dein letztes Approve oder Request changes auf dem aktuellen Stand liegt. Kommen neue Commits oder wird dein Review erneut angefragt, erscheinen sie wieder.
