@@ -67,6 +67,8 @@ const uiAtom = atom({ plugin: 'pr-panel', key: 'ui' } as const, UI_INITIAL, {
 type Io = {
   run: (argv: readonly string[], init?: ProcessRunInit) => Promise<ProcessRunResult>
   cwd: () => Promise<string>
+  listDirs: (path: string) => Promise<string[]>
+  exists: (path: string) => Promise<boolean>
   complete: (request: ModelCompleteRequest) => Promise<ModelCompleteResult>
   after: (ms: number, fn: () => void) => void
   list: (fn: (v: PrPanelList) => PrPanelList) => Promise<unknown>
@@ -99,9 +101,11 @@ async function run(
   argv: string[],
   stdin?: string,
   timeoutMs = 60_000,
+  cwd?: string,
 ): Promise<Run> {
   try {
     const r = await io().run(argv, {
+      cwd,
       stdin,
       timeoutMs,
       env: { GH_PROMPT_DISABLED: '1', NO_COLOR: '1', GH_NO_UPDATE_NOTIFIER: '1', GH_PAGER: '' },
@@ -132,24 +136,48 @@ function firstLine(text: string) {
   return line.length > 300 ? line.slice(0, 300) + '…' : line
 }
 
+// The session's repository: its folder, or, where that folder holds no Git
+// repository itself, the first direct subfolder that does (a project folder
+// with its repository one level down).
+async function findRepoDir(): Promise<string | null> {
+  const cwd = await io().cwd()
+  const here = await run(['git', 'rev-parse', '--show-toplevel'], undefined, 10_000, cwd)
+  if (here.isOk) return cwd
+  let dirs: string[] = []
+  try {
+    dirs = await io().listDirs(cwd)
+  } catch {
+    return null
+  }
+  const sep = cwd.includes('\\') ? '\\' : '/'
+  for (const name of dirs.filter(d => !d.startsWith('.')).sort().slice(0, 50)) {
+    const dir = cwd.replace(/[\\/]$/, '') + sep + name
+    if (await io().exists(dir + sep + '.git')) return dir
+  }
+  return null
+}
+
 async function gitState() {
+  const dir = await findRepoDir()
+  if (!dir) return null
   const [b, h] = await Promise.all([
-    run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], undefined, 10_000),
-    run(['git', 'rev-parse', 'HEAD'], undefined, 10_000),
+    run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], undefined, 10_000, dir),
+    run(['git', 'rev-parse', 'HEAD'], undefined, 10_000, dir),
   ])
   if (!b.isOk) return null
-  return { branch: b.out.trim(), head: h.isOk ? h.out.trim() : '' }
+  return { branch: b.out.trim(), head: h.isOk ? h.out.trim() : '', dir }
 }
 
 async function repoInfo() {
-  const cwd = await io().cwd()
+  const cwd = await findRepoDir()
+  if (!cwd) return null
   if (repoCache && repoCache.cwd === cwd) return repoCache
-  const r = await gh([
-    'repo',
-    'view',
-    '--json',
-    'nameWithOwner,squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed',
-  ])
+  const r = await run(
+    ['gh', 'repo', 'view', '--json', 'nameWithOwner,squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed'],
+    undefined,
+    60_000,
+    cwd,
+  )
   if (!r.isOk) return null
   const j = parseJson<{
     nameWithOwner: string
@@ -270,21 +298,6 @@ function itemOf(pr: GhListPr, reason: PrPanelReason): PrPanelItem {
 async function loadList(isQuiet = false) {
   const token = ++listToken
   await loadListCore(token, isQuiet)
-  if (token !== listToken) return
-  const list = await io().getList()
-  if (list.items.length > 0 || list.status === 'error') {
-    if (list.elsewhere) await io().list(l => ({ ...l, elsewhere: undefined }))
-    return
-  }
-  // Nothing here: point at open PRs of mine in other repositories.
-  const r = await gh(['search', 'prs', '--involves', '@me', '--state', 'open', '--limit', '20', '--json', 'repository,number,title'])
-  if (token !== listToken || !r.isOk) return
-  const found = parseJson<{ repository?: { nameWithOwner?: string }; number: number; title: string }[]>(r.out) ?? []
-  const elsewhere = found
-    .map(p => ({ repo: p.repository?.nameWithOwner ?? '?', number: p.number, title: p.title }))
-    .filter(p => p.repo !== list.repo)
-    .slice(0, 8)
-  await io().list(l => ({ ...l, elsewhere }))
 }
 
 async function loadListCore(token: number, isQuiet: boolean) {
@@ -295,7 +308,7 @@ async function loadListCore(token: number, isQuiet: boolean) {
     if (token === listToken)
       await io().list(() => ({
         status: 'norepo',
-        error: 'Kein Git-Repository im Arbeitsordner der Session.',
+        error: 'Kein Git-Repository im Ordner der Session oder in seinen Unterordnern.',
         mergeMethods: [],
         items: [],
       }))
@@ -829,6 +842,8 @@ export const register: Register = on => {
     ioRef = {
       run: (argv, init) => $.process.run(argv, init),
       cwd: () => $.session.cwd(),
+      listDirs: async path => (await $.fs.list(path)).filter(entry => entry.kind === 'dir').map(entry => entry.name),
+      exists: path => $.fs.exists(path),
       complete: request => $.model.complete(request),
       after: (ms, fn) => {
         $.clock.after(ms, fn)
@@ -935,18 +950,6 @@ export const register: Register = on => {
           {header}
           {flashRow}
           <Box flexDirection="column">{rows}</Box>
-          {list.elsewhere && list.elsewhere.length > 0 && (
-            <Box flexDirection="column">
-              <Text dimColor size="caption">
-                Offen in anderen Repos (Session dort starten, um sie hier zu sehen):
-              </Text>
-              {list.elsewhere.map(p => (
-                <Text dimColor wrap="truncate-end">
-                  {p.repo} #{p.number} {p.title}
-                </Text>
-              ))}
-            </Box>
-          )}
           {list.updatedAt && <Text dimColor size="caption">Aktualisiert {ago(list.updatedAt)}</Text>}
         </Box>
       )

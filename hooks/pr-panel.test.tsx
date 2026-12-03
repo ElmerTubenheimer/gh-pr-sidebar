@@ -1,4 +1,5 @@
 import { expect, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
 
 const PANE = {
   plugin: 'pr-panel',
@@ -55,9 +56,11 @@ const DIFF = [
 const calls: string[][] = []
 let isEmptyRepo = false
 
-function fakeGh(argv: readonly string[]) {
-  calls.push([...argv])
+function fakeGh(argv: readonly string[], cwd?: string) {
+  calls.push([...argv, `@${cwd ?? ''}`])
   const a = argv.join(' ')
+  if (a.startsWith('git rev-parse --show-toplevel')) return cwd === '/proj' ? fail('not a git repository') : ok(`${cwd}
+`)
   if (a.startsWith('git rev-parse --abbrev-ref')) return ok('feature-x\n')
   if (a.startsWith('git rev-parse HEAD')) return ok('abc\n')
   if (a.startsWith('gh repo view'))
@@ -70,13 +73,6 @@ function fakeGh(argv: readonly string[]) {
       }),
     )
   if (a.startsWith('gh api user')) return ok('me\n')
-  if (a.startsWith('gh search prs'))
-    return ok(
-      JSON.stringify([
-        { repository: { nameWithOwner: 'acme/app' }, number: 99, title: 'same repo' },
-        { repository: { nameWithOwner: 'me/other' }, number: 2, title: 'Protokoll 0.3' },
-      ]),
-    )
   if (isEmptyRepo && a.startsWith('gh pr')) return ok(a.startsWith('gh pr view') ? '' : '[]')
   if (a.startsWith('gh pr view feature-x')) return ok(JSON.stringify(pr(10, 'me')))
   if (a.includes('review-requested:@me'))
@@ -137,7 +133,7 @@ test('list, detail, warnings and confirmed merge', async ($, on) => {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/repo' }))
-  on('process.run', (_, e) => fakeGh(e.argv))
+  on('process.run', (_, e) => fakeGh(e.argv, e.init?.cwd))
   on('model.complete', () => ({
     value: {
       isAnswered: true,
@@ -173,7 +169,7 @@ test('list, detail, warnings and confirmed merge', async ($, on) => {
     expect((await ui.find({ type: 'Button', key: 'confirm-yes' }))?.text).toMatch(/Trotzdem mergen/)
     await ui.press({ key: 'confirm-yes' })
     const merge = calls.find(c => c[1] === 'pr' && c[2] === 'merge')
-    expect(merge).toEqual(['gh', 'pr', 'merge', '20', '-R', 'acme/app', '--squash'])
+    expect(merge?.slice(0, 7)).toEqual(['gh', 'pr', 'merge', '20', '-R', 'acme/app', '--squash'])
 
     // Diff file expands and line mode offers line buttons
     await ui.press({ key: 'ft-0' })
@@ -185,21 +181,47 @@ test('list, detail, warnings and confirmed merge', async ($, on) => {
   }
 })
 
-test('an empty repo says which repo and points at open PRs elsewhere', async ($, on) => {
-  isEmptyRepo = true
+
+function setup(on: On, cwd: string) {
   on('command.register', () => ({ value: { command: 'prs' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/repo' }))
-  on('process.run', (_, e) => fakeGh(e.argv))
+  on('session.cwd', () => ({ value: cwd }))
+  on('process.run', (_, e) => fakeGh(e.argv, e.init?.cwd))
+  on('fs.list', () => ({
+    value: [
+      { name: '.cache', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
+      { name: 'docs', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
+      { name: 'protokoll', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
+      { name: 'notes.md', kind: 'file', size: 1, mtimeMs: 0, isLink: false },
+    ],
+  }))
+  on('fs.exists', (_, e) => ({ value: e.path.split(String.fromCharCode(92)).join('/').endsWith('/proj/protokoll/.git') }))
+}
 
+test('a project folder uses the repository in its subfolder', async ($, on) => {
+  setup(on, '/proj')
+  await $.session.start({ cwd: '/proj', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  calls.length = 0
+  await ui.press({ key: 'refresh' })
+
+  const rows = (await ui.findAll({ type: 'Button' })).map(b => b.key)
+  expect(rows).toContain('pr-10')
+  const branch = calls.find(c => c.join(' ').startsWith('git rev-parse --abbrev-ref'))
+  expect(branch?.at(-1)).toBe('@/proj/protokoll')
+  // Only the one repository is asked for: no search across GitHub.
+  expect(calls.some(c => c[1] === 'search')).toBe(false)
+  await ui.unmount()
+})
+
+test('an empty repo says which repo it looked in', async ($, on) => {
+  isEmptyRepo = true
+  setup(on, '/repo')
   await $.session.start({ cwd: '/repo', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
-
   expect(await ui.find({ type: 'Text', text: /Keine offenen PRs für dich in acme\/app/ })).toBeTruthy()
-  expect(await ui.find({ type: 'Text', text: /me\/other #2/ })).toBeTruthy()
-  expect(await ui.find({ type: 'Text', text: /same repo/ })).toBeFalsy()
   await ui.unmount()
   isEmptyRepo = false
 })

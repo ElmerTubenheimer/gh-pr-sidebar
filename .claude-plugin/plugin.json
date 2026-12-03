@@ -1,6 +1,6 @@
 {
   "name": "pr-panel",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Seitenfenster für GitHub-PRs über die gh-CLI: passende PRs, Details, Diff, Kommentare und Review-Aktionen.",
   "license": "MIT",
   "types": "./types/index.d.ts"
